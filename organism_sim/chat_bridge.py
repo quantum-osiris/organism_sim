@@ -40,7 +40,6 @@ from dnalang import check as dl_check
 from dnalang import parse as dl_parse
 from dnalang.action_dsl import DSLError, parse_sexpr
 from dnalang.parser import ParseError
-from dnalang.regulation import Trigger
 
 from .agent import LCSAgent
 from .grn import GRN, METRICS, PARAMS, genome_to_dna
@@ -216,9 +215,15 @@ def gate(source: str, grn: GRN) -> GateResult:
         res.errors.append(f"convert: {e}")
         return res
     new = list(spec.genome.genes)
+    if spec.genome.case_sensitive_names != grn.genome.case_sensitive_names:
+        live = "0.5" if grn.genome.case_sensitive_names else "0.4"
+        res.errors.append(f"proposal's dnalang version differs from the live genome's ({live}): "
+                          "trigger names would be read with a different case rule")
+        return res
     # 2. static checks on the merged genome (so refs to live genes resolve, dup ids show)
     res.stage = "check"
-    merged = Genome(genes=list(grn.genome.genes) + new, version=grn.genome.version + 1)
+    merged = Genome(genes=list(grn.genome.genes) + new, version=grn.genome.version + 1,
+                    case_sensitive_names=grn.genome.case_sensitive_names)
     merged_src = genome_to_dna(merged, "MERGED", header=("gate: live genome + proposal",))
     res.merged_dna = merged_src
     try:
@@ -235,7 +240,7 @@ def gate(source: str, grn: GRN) -> GateResult:
     width = grn.agent.cond_len
     for g in new:
         try:
-            t = Trigger.parse(g.trigger)
+            t = merged.parse_trigger(g.trigger)
         except ValueError as e:
             res.errors.append(f"gene {g.id}: {e}")
             continue

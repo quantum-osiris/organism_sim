@@ -168,6 +168,9 @@ class Genome:
     genes: List[Gene] = field(default_factory=list)
     version: int = 1
     purpose: str = ""
+    # dnalang ``lang dna 0.5``: signal names and gene ids in triggers keep their case. It is
+    # serialised (and fingerprinted) only when true, so earlier genomes keep their identity.
+    case_sensitive_names: bool = False
 
     def expressions(self) -> List[float]:
         return [g.expression for g in self.genes]
@@ -179,17 +182,32 @@ class Genome:
         return [g.phase_deg for g in self.genes]
 
     def fingerprint(self) -> str:
-        payload = json.dumps([g.to_dict() for g in self.genes], sort_keys=True)
+        body: Any = [g.to_dict() for g in self.genes]
+        if self.case_sensitive_names:
+            body = {"case_sensitive_names": True, "genes": body}
+        payload = json.dumps(body, sort_keys=True)
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"version": self.version, "purpose": self.purpose,
-                "genes": [g.to_dict() for g in self.genes], "fingerprint": self.fingerprint()}
+        d = {"version": self.version, "purpose": self.purpose,
+             "genes": [g.to_dict() for g in self.genes], "fingerprint": self.fingerprint()}
+        if self.case_sensitive_names:
+            d["case_sensitive_names"] = True
+        return d
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Genome":
         return cls(genes=[Gene.from_dict(g) for g in d.get("genes", [])],
-                   version=int(d.get("version", 1)), purpose=str(d.get("purpose", "")))
+                   version=int(d.get("version", 1)), purpose=str(d.get("purpose", "")),
+                   case_sensitive_names=bool(d.get("case_sensitive_names", False)))
+
+    def parse_trigger(self, text: str):
+        """Parse a gene trigger under this genome's language version. The default call is
+        kept for 0.4 genomes so older dnalang releases (without ``fold_case``) still work."""
+        from dnalang.regulation import Trigger
+        if self.case_sensitive_names:
+            return Trigger.parse(text, fold_case=False)
+        return Trigger.parse(text)
 
     def __len__(self) -> int:
         return len(self.genes)
@@ -261,8 +279,14 @@ def _from_language(text: str):
             g.phase_deg = ph
     dna = org.sections.get("dna", {})
     metrics = org.sections.get("metrics", {})
+    try:
+        from dnalang.parser import STRICT_VERSIONS
+    except ImportError:                           # dnalang without language versions
+        STRICT_VERSIONS = ()
+    strict = getattr(org, "lang_version", None) in STRICT_VERSIONS
     return OrganismSpec(
-        name=org.name, genome=Genome(genes=genes, purpose=str(dna.get("purpose", ""))),
+        name=org.name, genome=Genome(genes=genes, purpose=str(dna.get("purpose", "")),
+                                     case_sensitive_names=strict),
         domain=str(org.meta.get("domain", "general")), version=str(org.meta.get("version", "0.1.0")),
         meta={"raw_meta": dict(org.meta), "raw_dna": dict(dna), "raw_metrics": dict(metrics),
               "parsed_by": "dnalang"},
@@ -281,6 +305,15 @@ _SECTION_RE = re.compile(r"\b(meta|dna|metrics|genome)\s*\{", re.I)
 _GENE_RE = re.compile(
     r"\bgene(?:\s*\[\s*(\d+)\s*\]\s*=\s*|\s+)([A-Za-z_][A-Za-z0-9_]*)\s*\{", re.I)
 _KV_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)\s*:\s*("(?:[^"\\]|\\.)*"|\[[^\]]*\]|[^,\n}]+)')
+
+
+def _declares_strict_version(text: str) -> bool:
+    """True when *text* opens with a strict ``lang dna X.Y;`` pragma (dnalang 0.5)."""
+    try:
+        from dnalang.parser import STRICT_VERSIONS, _declared_version
+    except ImportError:                           # dnalang without language versions
+        return False
+    return _declared_version(text) in STRICT_VERSIONS
 
 
 def _strip_comments(text: str) -> str:
@@ -359,7 +392,8 @@ def parse_dna(text: str) -> OrganismSpec:
     try:
         return _from_language(text)
     except Exception:
-        pass
+        if _declares_strict_version(text):
+            raise                                 # a strict file never falls back to the tolerant reader
     src = _strip_comments(text)
     m = _ORG_RE.search(src)
     if not m:
