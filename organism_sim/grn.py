@@ -62,7 +62,7 @@ class GRN:
         self.genome = genome
         self.agent = agent
         self.rng = np.random.default_rng(seed + 9001)
-        self.triggers: Dict[str, Trigger] = {g.id: Trigger.parse(g.trigger) for g in genome.genes}
+        self.triggers: Dict[str, Trigger] = {g.id: genome.parse_trigger(g.trigger) for g in genome.genes}
         for gid, t in self.triggers.items():
             if t.kind == "when" and t.ref not in METRICS:
                 raise ValueError(f"gene {gid}: unknown metric {t.ref!r}; runtime metrics are {METRICS}")
@@ -123,7 +123,7 @@ class GRN:
         known = set(ids)
         triggers: Dict[str, Trigger] = {}
         for g in new:
-            t = Trigger.parse(g.trigger)                       # ValueError on bad syntax
+            t = self.genome.parse_trigger(g.trigger)           # ValueError on bad syntax
             if t.kind == "when" and t.ref not in METRICS:
                 raise ValueError(f"gene {g.id}: unknown metric {t.ref!r}; runtime metrics are {METRICS}")
             if t.kind == "after" and t.ref not in known:
@@ -140,7 +140,8 @@ class GRN:
         order = self._topo(merged)
         # commit
         self.genome = Genome(genes=merged, version=self.genome.version + 1,
-                             purpose=self.genome.purpose)
+                             purpose=self.genome.purpose,
+                             case_sensitive_names=self.genome.case_sensitive_names)
         self.triggers.update(triggers)
         self.by_id = {g.id: g for g in merged}
         self.order = order
@@ -235,7 +236,7 @@ class GRN:
         for g in genome.genes:
             g2 = Gene.from_dict(g.to_dict())
             if rng.random() < rate:
-                t = Trigger.parse(g2.trigger)
+                t = genome.parse_trigger(g2.trigger)
                 if t.kind == "when":
                     r = rng.random()
                     if r < 0.5:
@@ -253,15 +254,19 @@ class GRN:
             if not g2.is_rule and rng.random() < rate:
                 g2.action = _mutate_action(g2.action, rng)
             genes.append(g2)
-        return Genome(genes=genes, version=genome.version + 1, purpose=genome.purpose)
+        return Genome(genes=genes, version=genome.version + 1, purpose=genome.purpose,
+                      case_sensitive_names=genome.case_sensitive_names)
 
     @staticmethod
     def crossover(a: Genome, b: Genome, rng: np.random.Generator) -> Genome:
+        if a.case_sensitive_names != b.case_sensitive_names:
+            raise ValueError("cannot cross genomes of different dnalang versions (trigger name case)")
         clusters = sorted({g.cluster for g in a.genes} | {g.cluster for g in b.genes})
         take_a = {c: bool(rng.random() < 0.5) for c in clusters}
         genes = [Gene.from_dict(g.to_dict()) for g in a.genes if take_a[g.cluster]] + \
                 [Gene.from_dict(g.to_dict()) for g in b.genes if not take_a[g.cluster]]
-        return Genome(genes=genes, version=max(a.version, b.version) + 1, purpose=a.purpose)
+        return Genome(genes=genes, version=max(a.version, b.version) + 1, purpose=a.purpose,
+                      case_sensitive_names=a.case_sensitive_names)
 
 
 def _find_cycle(genes: Sequence[Gene]) -> List[str]:
@@ -306,8 +311,9 @@ def _mutate_action(src: str, rng: np.random.Generator) -> str:
 
 
 def genome_to_dna(genome: Genome, name: str, header: Sequence[str] = ()) -> str:
-    lines = [f"// {h}" for h in header] + [f"ORGANISM {name} {{",
-                                            f'    META {{ version: "{genome.version}", domain: "grn" }}', "    GENOME {"]
+    pragma = ["lang dna 0.5;"] if genome.case_sensitive_names else []
+    lines = [f"// {h}" for h in header] + pragma + [
+        f"ORGANISM {name} {{", f'    META {{ version: "{genome.version}", domain: "grn" }}', "    GENOME {"]
     for g in genome.genes:
         fields = [f'id: "{g.id}"', f'trigger: "{g.trigger}"']
         if g.condition:
